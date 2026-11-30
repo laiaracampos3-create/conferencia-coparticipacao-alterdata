@@ -100,6 +100,13 @@ def extrair_alterdata_pdf(arquivo_bytes: bytes, nome_arquivo: str, verba: str) -
     return registros
 
 
+def _limpar_nome_titular(trecho: str) -> str:
+    nome = re.sub(r"^[A-Z0-9]+\s*-\s*", "", str(trecho or "").strip())
+    nome = re.sub(r"\s+Tipo:.*$", "", nome, flags=re.IGNORECASE)
+    nome = re.sub(r"\s+", " ", nome).strip(" -:")
+    return nome
+
+
 def extrair_coparticipacao_pdf(
     arquivo_bytes: bytes,
     nome_arquivo: str,
@@ -123,32 +130,35 @@ def extrair_coparticipacao_pdf(
     aguardando_total = False
 
     for i, linha in enumerate(linhas_limpas):
-        m_tit = re.search(
-            r"Titular:\s*[A-Z0-9]+\s*-\s*([A-ZÀ-Ú][A-ZÀ-Ú\s\.\-]+?)(?:\s+Tipo:|\s*$)",
-            linha,
-        )
-        if not m_tit and linha.rstrip(":").strip().lower() == "titular" and i + 1 < len(linhas_limpas):
-            m_tit = re.search(
-                r"[A-Z0-9]+\s*-\s*([A-ZÀ-Ú][A-ZÀ-Ú\s\.\-]+?)(?:\s+Tipo:|\s*$)",
-                linhas_limpas[i + 1],
-            )
+        nome_tit = ""
 
+        # Caso 1: "Titular: ..." na mesma linha
+        m_tit = re.search(r"Titular\s*:?\s*(.+)$", linha, re.IGNORECASE)
         if m_tit:
-            nome_tit = re.sub(r"\s+", " ", m_tit.group(1)).strip()
-            titular_atual = {
-                "nome_exibicao": nome_tit,
-                "nome_chave": normalizar_nome(nome_tit, remover_conectivos=True),
-                "totais_familia": [],
-                "itens_rs": [],
-            }
-            titulares.append(titular_atual)
-            aguardando_total = False
-            continue
+            depois = m_tit.group(1).strip()
+            if depois:
+                nome_tit = _limpar_nome_titular(depois)
+            # Caso 2: "Titular:" sozinho e nome/código na linha seguinte
+            if not nome_tit and i + 1 < len(linhas_limpas):
+                nome_tit = _limpar_nome_titular(linhas_limpas[i + 1])
+
+        if nome_tit and not re.match(r"^(Dt\.|Procedimento|Qtd\.|Prestador|Vl\.|Total)", nome_tit, re.IGNORECASE):
+            chave = normalizar_nome(nome_tit, remover_conectivos=True)
+            if chave:
+                titular_atual = {
+                    "nome_exibicao": nome_tit,
+                    "nome_chave": chave,
+                    "totais_familia": [],
+                    "itens_rs": [],
+                }
+                titulares.append(titular_atual)
+                aguardando_total = False
+                continue
 
         if titular_atual is None:
             continue
 
-        if re.search(r"(Total\s+Família|Valor\s+Total\s+Seg\.?)", linha, re.IGNORECASE):
+        if re.search(r"(Total\s+Fam[íi]lia|Valor\s+Total\s+Seg\.?)", linha, re.IGNORECASE):
             vals_linha = re.findall(r"R?\$?\s*([\d\.]+,\d{2})", linha)
             if vals_linha:
                 titular_atual["totais_familia"].append(parse_valor_br(vals_linha[-1]))
@@ -164,7 +174,7 @@ def extrair_coparticipacao_pdf(
                 aguardando_total = False
                 continue
 
-        if "Mensalidade:" in linha or linha.startswith("Total("):
+        if "Mensalidade:" in linha or re.match(r"^Total\s*\(", linha, re.IGNORECASE):
             continue
 
         valores_rs = re.findall(r"R\$\s*([\d\.]+,\d{2})", linha)
@@ -173,8 +183,6 @@ def extrair_coparticipacao_pdf(
 
     registros = []
     for t in titulares:
-        if not t["nome_chave"]:
-            continue
         if t["totais_familia"]:
             valor_final = round(sum(t["totais_familia"]), 2)
         elif t["itens_rs"]:
@@ -268,7 +276,7 @@ if st.button("Processar e Cruzar Relatórios", type="primary"):
     )
 
     st.info(
-        f"Registros extraídos — Coparticipação: {len(linhas_copart)} | "
+        f"Registos extraídos — Coparticipação: {len(linhas_copart)} | "
         f"Alterdata: {len(linhas_alt)}"
     )
 
@@ -278,7 +286,7 @@ if st.button("Processar e Cruzar Relatórios", type="primary"):
     if copart_df.empty or alt_df.empty:
         st.warning(
             "Um dos relatórios não devolveu linhas válidas. "
-            "Veja os contadores acima para identificar qual dos PDFs veio vazio."
+            "Veja os contadores acima para identificar quais PDFs estão vazios."
         )
         st.stop()
 
