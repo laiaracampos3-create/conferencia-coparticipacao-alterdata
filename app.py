@@ -7,9 +7,15 @@ import pandas as pd
 import streamlit as st
 
 st.set_page_config(
-    page_title="Conferência Coparticipação x Alterdata",
+    page_title="Conferência Coparticipação x Alterdata — Turin Transportes",
     layout="wide",
 )
+
+UNIDADES_OPCOES = [
+    "0002 - Ouro Branco",
+    "0004 - Conselheiro Lafaiete",
+    "Geral / Ambas",
+]
 
 
 def normalizar_nome(nome: str, remover_conectivos: bool = True) -> str:
@@ -47,11 +53,27 @@ def parse_valor_br(valor_str: str) -> float:
     return -val if negativo else val
 
 
-def extrair_alterdata_pdf(arquivo_bytes: bytes, nome_arquivo: str, verba: str) -> list[dict]:
+def detectar_unidade_por_codigo(texto_completo: str, fallback: str) -> str:
+    if re.search(r"\b0002\b", texto_completo):
+        return "0002 - Ouro Branco"
+    if re.search(r"\b0004\b", texto_completo):
+        return "0004 - Conselheiro Lafaiete"
+    return fallback
+
+
+def extrair_alterdata_pdf(
+    arquivo_bytes: bytes,
+    nome_arquivo: str,
+    unidade: str,
+    verba: str,
+) -> list[dict]:
     linhas = []
+    texto_paginas = []
+
     with pdfplumber.open(io.BytesIO(arquivo_bytes)) as pdf:
         for pagina in pdf.pages:
             texto = pagina.extract_text() or ""
+            texto_paginas.append(texto)
             for raw in texto.splitlines():
                 linha = re.sub(r"\s*\|\s*", " ", raw).strip()
                 if not linha:
@@ -72,6 +94,7 @@ def extrair_alterdata_pdf(arquivo_bytes: bytes, nome_arquivo: str, verba: str) -
                     continue
                 linhas.append(linha)
 
+    unidade_resolvida = detectar_unidade_por_codigo("\n".join(texto_paginas), unidade)
     texto_unido = " ".join(linhas)
     padrao_func = re.compile(
         r"(?:\b\d{4,6}\s+)?(?P<nome>[A-ZÀ-Ú][A-ZÀ-Ú\s]{2,}?)\s+(?P<cpf>\d{11})\s+(?P<resto>.+?)(?=(?:\s+\b\d{4,6}\s+[A-ZÀ-Ú]{2,})|$)"
@@ -92,7 +115,8 @@ def extrair_alterdata_pdf(arquivo_bytes: bytes, nome_arquivo: str, verba: str) -
             registros.append({
                 "nome_chave": chave,
                 "nome_exibicao": nome_raw,
-                "unidade": "Alterdata",
+                "cpf": m.group("cpf"),
+                "unidade": unidade_resolvida,
                 "verba": str(verba).strip(),
                 "arquivo": nome_arquivo,
                 "valor": valor,
@@ -132,17 +156,19 @@ def extrair_coparticipacao_pdf(
     for i, linha in enumerate(linhas_limpas):
         nome_tit = ""
 
-        # Caso 1: "Titular: ..." na mesma linha
         m_tit = re.search(r"Titular\s*:?\s*(.+)$", linha, re.IGNORECASE)
         if m_tit:
             depois = m_tit.group(1).strip()
             if depois:
                 nome_tit = _limpar_nome_titular(depois)
-            # Caso 2: "Titular:" sozinho e nome/código na linha seguinte
             if not nome_tit and i + 1 < len(linhas_limpas):
                 nome_tit = _limpar_nome_titular(linhas_limpas[i + 1])
 
-        if nome_tit and not re.match(r"^(Dt\.|Procedimento|Qtd\.|Prestador|Vl\.|Total)", nome_tit, re.IGNORECASE):
+        if nome_tit and not re.match(
+            r"^(Dt\.|Procedimento|Qtd\.|Prestador|Vl\.|Total)",
+            nome_tit,
+            re.IGNORECASE,
+        ):
             chave = normalizar_nome(nome_tit, remover_conectivos=True)
             if chave:
                 titular_atual = {
@@ -203,63 +229,85 @@ def extrair_coparticipacao_pdf(
 
 
 st.title("Conferência de Coparticipação x Alterdata")
-st.caption("Consolidação de múltiplos PDFs por nome normalizado e exportação em Excel (.xlsx).")
+st.caption("Unidades: 0002 - Ouro Branco e 0004 - Conselheiro Lafaiete — consolidação por nome normalizado.")
 
 similaridade_min = st.slider(
     "Limiar de similaridade para sugerir nomes semelhantes",
     min_value=0.60,
     max_value=0.98,
-    value=0.80,
+    value=0.82,
     step=0.02,
 )
 
 col_esq, col_dir = st.columns(2)
 
 with col_esq:
-    st.subheader("1. PDFs de Coparticipação (por unidade/plano)")
+    st.subheader("1. PDFs de Coparticipação (0002 Ouro Branco / 0004 Conselheiro Lafaiete)")
     pdfs_copart = st.file_uploader(
-        "Selecione um ou mais PDFs de coparticipação",
+        "Selecione os PDFs de coparticipação das unidades",
         type=["pdf"],
         accept_multiple_files=True,
         key="upload_copart",
     )
-    config_arquivos = []
+    config_copart = []
     if pdfs_copart:
         for idx, arq in enumerate(pdfs_copart):
             c1, c2 = st.columns(2)
-            unidade_val = c1.text_input(
+            padrao_idx = 0 if idx == 0 else (1 if idx == 1 else 0)
+            unidade_val = c1.selectbox(
                 f"Unidade ({arq.name})",
-                value=f"Unidade {idx + 1}",
-                key=f"un_{idx}_{arq.name}",
+                options=UNIDADES_OPCOES,
+                index=padrao_idx,
+                key=f"un_cop_{idx}_{arq.name}",
             )
             verba_val = c2.text_input(
                 f"Verba ({arq.name})",
                 value="675",
-                key=f"vb_{idx}_{arq.name}",
+                key=f"vb_cop_{idx}_{arq.name}",
             )
-            config_arquivos.append({
+            config_copart.append({
                 "arquivo": arq,
                 "unidade": unidade_val,
                 "verba": verba_val,
             })
 
 with col_dir:
-    st.subheader("2. PDF de Verba Lançada no Alterdata")
-    pdf_alterdata = st.file_uploader(
-        "Selecione o PDF do Alterdata",
+    st.subheader("2. PDF(s) de Verba Lançada no Alterdata")
+    pdfs_alterdata = st.file_uploader(
+        "Selecione um ou mais PDFs do Alterdata",
         type=["pdf"],
-        accept_multiple_files=False,
+        accept_multiple_files=True,
         key="upload_alterdata",
     )
-    verba_alt = st.text_input("Código da verba no Alterdata", value="675")
+    config_alterdata = []
+    if pdfs_alterdata:
+        for idx, arq in enumerate(pdfs_alterdata):
+            c1, c2 = st.columns(2)
+            padrao_idx = 2 if len(pdfs_alterdata) == 1 else (0 if idx == 0 else 1)
+            unidade_alt = c1.selectbox(
+                f"Unidade Alterdata ({arq.name})",
+                options=UNIDADES_OPCOES,
+                index=padrao_idx,
+                key=f"un_alt_{idx}_{arq.name}",
+            )
+            verba_alt = c2.text_input(
+                f"Verba Alterdata ({arq.name})",
+                value="675",
+                key=f"vb_alt_{idx}_{arq.name}",
+            )
+            config_alterdata.append({
+                "arquivo": arq,
+                "unidade": unidade_alt,
+                "verba": verba_alt,
+            })
 
 if st.button("Processar e Cruzar Relatórios", type="primary"):
-    if not config_arquivos or not pdf_alterdata:
-        st.error("Envie pelo menos um PDF de coparticipação e o PDF do Alterdata.")
+    if not config_copart or not config_alterdata:
+        st.error("Envie pelo menos um PDF de coparticipação e um PDF do Alterdata.")
         st.stop()
 
     linhas_copart = []
-    for item in config_arquivos:
+    for item in config_copart:
         linhas_copart.extend(
             extrair_coparticipacao_pdf(
                 arquivo_bytes=item["arquivo"].getvalue(),
@@ -269,14 +317,19 @@ if st.button("Processar e Cruzar Relatórios", type="primary"):
             )
         )
 
-    linhas_alt = extrair_alterdata_pdf(
-        arquivo_bytes=pdf_alterdata.getvalue(),
-        nome_arquivo=pdf_alterdata.name,
-        verba=verba_alt,
-    )
+    linhas_alt = []
+    for item in config_alterdata:
+        linhas_alt.extend(
+            extrair_alterdata_pdf(
+                arquivo_bytes=item["arquivo"].getvalue(),
+                nome_arquivo=item["arquivo"].name,
+                unidade=item["unidade"],
+                verba=item["verba"],
+            )
+        )
 
     st.info(
-        f"Registos extraídos — Coparticipação: {len(linhas_copart)} | "
+        f"Registros extraídos — Coparticipação: {len(linhas_copart)} | "
         f"Alterdata: {len(linhas_alt)}"
     )
 
@@ -286,21 +339,37 @@ if st.button("Processar e Cruzar Relatórios", type="primary"):
     if copart_df.empty or alt_df.empty:
         st.warning(
             "Um dos relatórios não devolveu linhas válidas. "
-            "Veja os contadores acima para identificar quais PDFs estão vazios."
+            "Verifique os contadores acima."
         )
         st.stop()
+
+    resumo_cop_un = copart_df.groupby("unidade", as_index=False).agg(
+        qtd_titulares=("nome_chave", "nunique"),
+        valor_cobrado=("valor", "sum"),
+    )
+    resumo_alt_un = alt_df.groupby("unidade", as_index=False).agg(
+        qtd_funcionarios_alt=("nome_chave", "nunique"),
+        valor_lancado=("valor", "sum"),
+    )
+    resumo_unidades = pd.merge(resumo_cop_un, resumo_alt_un, on="unidade", how="outer").fillna(0)
+    resumo_unidades["diferenca"] = (
+        resumo_unidades["valor_cobrado"] - resumo_unidades["valor_lancado"]
+    ).round(2)
 
     copart_agg = copart_df.groupby("nome_chave", as_index=False).agg(
         nome_copart=("nome_exibicao", "first"),
         valor_cobrado=("valor", "sum"),
-        unidades=("unidade", lambda s: " | ".join(sorted(set(s)))),
+        unidade_copart=("unidade", lambda s: " | ".join(sorted(set(s)))),
         verbas_cobradas=("verba", lambda s: " | ".join(sorted(set(s)))),
-        arquivos_origem=("arquivo", lambda s: " | ".join(sorted(set(s)))),
+        arquivos_copart=("arquivo", lambda s: " | ".join(sorted(set(s)))),
     )
 
     alt_agg = alt_df.groupby("nome_chave", as_index=False).agg(
         nome_alterdata=("nome_exibicao", "first"),
+        cpf_alterdata=("cpf", "first"),
         valor_lancado=("valor", "sum"),
+        unidade_alterdata=("unidade", lambda s: " | ".join(sorted(set(s)))),
+        arquivos_alterdata=("arquivo", lambda s: " | ".join(sorted(set(s)))),
     )
 
     base = pd.merge(copart_agg, alt_agg, on="nome_chave", how="outer")
@@ -319,6 +388,7 @@ if st.button("Processar e Cruzar Relatórios", type="primary"):
 
     base["status"] = base.apply(classificar_status, axis=1)
     base["nome_referencia"] = base["nome_copart"].fillna(base["nome_alterdata"])
+    base["unidade"] = base["unidade_copart"].fillna(base["unidade_alterdata"])
 
     apenas_copart = base[base["status"] == "Cobrado e não lançado no Alterdata"]
     apenas_alt = base[base["status"] == "Lançado no Alterdata e não cobrado"]
@@ -337,8 +407,8 @@ if st.button("Processar e Cruzar Relatórios", type="primary"):
         if melhor_score >= similaridade_min:
             sugestoes.append({
                 "nome_copart": r_cop["nome_copart"],
+                "unidade_copart": r_cop["unidade_copart"],
                 "valor_cobrado": r_cop["valor_cobrado"],
-                "unidades": r_cop["unidades"],
                 "candidato_alterdata": melhor_nome,
                 "valor_lancado_candidato": melhor_val_alt,
                 "similaridade": round(melhor_score, 2),
@@ -348,20 +418,25 @@ if st.button("Processar e Cruzar Relatórios", type="primary"):
 
     colunas_finais = [
         "nome_referencia",
-        "unidades",
+        "cpf_alterdata",
+        "unidade",
         "verbas_cobradas",
         "valor_cobrado",
         "valor_lancado",
         "diferenca",
         "status",
-        "arquivos_origem",
+        "arquivos_copart",
+        "arquivos_alterdata",
     ]
-    resultado = base[colunas_finais].sort_values(by=["status", "nome_referencia"])
+    resultado = base[colunas_finais].sort_values(by=["status", "unidade", "nome_referencia"])
 
     m1, m2, m3 = st.columns(3)
     m1.metric("Total Cobrado (R$)", f"{base['valor_cobrado'].sum():,.2f}")
     m2.metric("Total Lançado (R$)", f"{base['valor_lancado'].sum():,.2f}")
     m3.metric("Diferença Líquida (R$)", f"{base['diferenca'].sum():,.2f}")
+
+    st.subheader("Resumo por Unidade")
+    st.dataframe(resumo_unidades, use_container_width=True)
 
     st.subheader("Divergências e Pendências")
     st.dataframe(resultado[resultado["status"] != "Batendo"], use_container_width=True)
@@ -375,6 +450,7 @@ if st.button("Processar e Cruzar Relatórios", type="primary"):
 
     buffer_xlsx = io.BytesIO()
     with pd.ExcelWriter(buffer_xlsx, engine="openpyxl") as writer:
+        resumo_unidades.to_excel(writer, sheet_name="Resumo_Unidades", index=False)
         resultado[resultado["status"] != "Batendo"].to_excel(
             writer, sheet_name="Divergencias", index=False
         )
@@ -392,6 +468,6 @@ if st.button("Processar e Cruzar Relatórios", type="primary"):
     st.download_button(
         label="Baixar Relatório Consolidado (.xlsx)",
         data=buffer_xlsx,
-        file_name="conferencia_coparticipacao_alterdata.xlsx",
+        file_name="conferencia_coparticipacao_0002_0004.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
